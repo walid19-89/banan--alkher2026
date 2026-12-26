@@ -16,7 +16,7 @@ import { api, apiErrorMessage } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useRealtimeVersion } from '../lib/realtime';
 import { useToast } from '../lib/toast';
-import { formatNumber, money, monthLabel, monthOptions, subscriptionStatus, todayISO } from '../lib/format';
+import { formatNumber, money, monthLabel, monthOptions, refReceipt, subscriptionStatus, todayISO } from '../lib/format';
 import {
   currentHijriMonthKey,
   hijriMonthKey,
@@ -87,6 +87,9 @@ export function SubscriptionsPage() {
   });
   const [savingPayment, setSavingPayment] = useState(false);
   const [paymentError, setPaymentError] = useState('');
+  const [manualReceiptNo, setManualReceiptNo] = useState('');
+  const [reusableReceiptNos, setReusableReceiptNos] = useState<number[]>([]);
+  const [nextAutoReceiptNo, setNextAutoReceiptNo] = useState<number | null>(null);
   const [printReceipt, setPrintReceipt] = useState<Receipt | null>(null);
 
   const [editingDue, setEditingDue] = useState<Subscription | null>(null);
@@ -151,8 +154,29 @@ export function SubscriptionsPage() {
     }
   }
 
+  useEffect(() => {
+    if (!paying || !capabilities?.reuseReceiptNumbers) return;
+    let cancelled = false;
+    api
+      .get<{ reusable: number[]; next_auto: number }>('/receipts/reusable-numbers')
+      .then((payload) => {
+        if (cancelled) return;
+        setReusableReceiptNos(payload.reusable ?? []);
+        setNextAutoReceiptNo(payload.next_auto ?? null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setReusableReceiptNos([]);
+        setNextAutoReceiptNo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paying, capabilities?.reuseReceiptNumbers]);
+
   function openPayment(subscription: Subscription) {
     setPaying(subscription);
+    setManualReceiptNo('');
     setPaymentError('');
     setPayForm({ payment_method: 'cash', receipt_date: todayISO(), notes: '' });
   }
@@ -169,9 +193,11 @@ export function SubscriptionsPage() {
         payment_method: payForm.payment_method,
         receipt_date: payForm.receipt_date,
         notes: payForm.notes,
+        receipt_no: manualReceiptNo ? Number(manualReceiptNo) : null,
       });
-      toast.success('تم سداد كامل الاستحقاق وإصدار سند القبض');
+      toast.success(`تم سداد كامل الاستحقاق وإصدار سند القبض ${refReceipt(payload.receipt.receipt_no)}`);
       setPaying(null);
+      setManualReceiptNo('');
       setPrintReceipt(payload.receipt);
       await load(false);
     } catch (submitError) {
@@ -587,6 +613,28 @@ export function SubscriptionsPage() {
               <div><span>المسدد سابقاً</span><strong>{money(paying.paid_amount)}</strong></div>
               <div><span>المطلوب سداده كاملاً</span><strong className="danger-text">{money(paying.remaining ?? paying.amount - paying.paid_amount)}</strong></div>
             </div>
+            {capabilities?.reuseReceiptNumbers && (
+              <Field
+                label="رقم السند"
+                hint={reusableReceiptNos.length
+                  ? 'اتركه على الترقيم التلقائي، أو اختر رقماً لسند محذوف لإعادة استخدامه'
+                  : 'لا توجد أرقام سندات محذوفة حالياً — سيُستخدم الترقيم التلقائي'}
+              >
+                <Select
+                  value={manualReceiptNo}
+                  onChange={(event) => setManualReceiptNo(event.target.value)}
+                >
+                  <option value="">
+                    ترقيم تلقائي{nextAutoReceiptNo ? ` — ${refReceipt(nextAutoReceiptNo)}` : ''}
+                  </option>
+                  {reusableReceiptNos.map((number) => (
+                    <option key={number} value={String(number)}>
+                      {refReceipt(number)} — رقم محذوف متاح لإعادة الاستخدام
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
             <div className="form-grid two">
               <Field label="طريقة الدفع" required>
                 <Select

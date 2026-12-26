@@ -50,11 +50,13 @@ export interface Capabilities {
   addReceipts: boolean;
   editReceipts: boolean;
   deleteReceipts: boolean;
+  reuseReceiptNumbers: boolean;
   printReceipts: boolean;
   viewExpenses: boolean;
   addExpenses: boolean;
   editExpenses: boolean;
   deleteExpenses: boolean;
+  reuseExpenseNumbers: boolean;
   printExpenses: boolean;
   exportReports: boolean;
   printReports: boolean;

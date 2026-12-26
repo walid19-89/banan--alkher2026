@@ -73,6 +73,9 @@ export function ReceiptsPage() {
   );
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const [manualReceiptNo, setManualReceiptNo] = useState('');
+  const [reusableReceiptNos, setReusableReceiptNos] = useState<number[]>([]);
+  const [nextAutoReceiptNo, setNextAutoReceiptNo] = useState<number | null>(null);
   const [printing, setPrinting] = useState<Receipt | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [importing, setImporting] = useState(false);
@@ -161,6 +164,26 @@ export function ReceiptsPage() {
   }, []);
 
   useEffect(() => {
+    if (!open || !capabilities?.reuseReceiptNumbers) return;
+    let cancelled = false;
+    api
+      .get<{ reusable: number[]; next_auto: number }>('/receipts/reusable-numbers')
+      .then((payload) => {
+        if (cancelled) return;
+        setReusableReceiptNos(payload.reusable ?? []);
+        setNextAutoReceiptNo(payload.next_auto ?? null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setReusableReceiptNos([]);
+        setNextAutoReceiptNo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, capabilities?.reuseReceiptNumbers]);
+
+  useEffect(() => {
     if (form.receipt_type !== 'subscription' || !form.member_id) {
       setMemberArrears(null);
       return;
@@ -227,6 +250,7 @@ export function ReceiptsPage() {
       attachment_url: null,
       attachments: [],
     });
+    setManualReceiptNo('');
     setFormError('');
     setOpen(true);
   }
@@ -276,6 +300,7 @@ export function ReceiptsPage() {
         notes: form.notes.trim() || null,
         attachment_url: form.attachment_url,
         attachments: form.attachments,
+        receipt_no: manualReceiptNo ? Number(manualReceiptNo) : null,
       });
       toast.success(`تم إصدار سند القبض ${refReceipt(payload.receipt.receipt_no)} بنجاح`);
       if (Number(payload.receipt.advance_credited) > 0) {
@@ -284,6 +309,7 @@ export function ReceiptsPage() {
         );
       }
       setOpen(false);
+      setManualReceiptNo('');
       setPrinting(payload.receipt);
       await load(false);
     } catch (saveError) {
@@ -350,7 +376,11 @@ export function ReceiptsPage() {
     if (!window.confirm(`هل تريد حذف السند ${refReceipt(receipt.receipt_no)} بمبلغ ${money(receipt.amount)}؟ سيتم عكس توزيع المبلغ على الاستحقاقات إذا كان سند اشتراك.`)) return;
     try {
       await api.del(`/receipts/${receipt.id}`);
-      toast.success('تم حذف السند');
+      toast.success(
+        capabilities?.reuseReceiptNumbers
+          ? `تم حذف السند — الرقم ${refReceipt(receipt.receipt_no)} متاح الآن لإعادة الاستخدام`
+          : 'تم حذف السند'
+      );
       await load(false);
     } catch (deleteError) {
       toast.error(apiErrorMessage(deleteError));
@@ -710,6 +740,29 @@ export function ReceiptsPage() {
                 />
               </Field>
             </div>
+
+            {capabilities?.reuseReceiptNumbers && (
+              <Field
+                label="رقم السند"
+                hint={reusableReceiptNos.length
+                  ? 'اتركه على الترقيم التلقائي، أو اختر رقماً لسند محذوف لإعادة استخدامه'
+                  : 'لا توجد أرقام سندات محذوفة حالياً — سيُستخدم الترقيم التلقائي'}
+              >
+                <Select
+                  value={manualReceiptNo}
+                  onChange={(event) => setManualReceiptNo(event.target.value)}
+                >
+                  <option value="">
+                    ترقيم تلقائي{nextAutoReceiptNo ? ` — ${refReceipt(nextAutoReceiptNo)}` : ''}
+                  </option>
+                  {reusableReceiptNos.map((number) => (
+                    <option key={number} value={String(number)}>
+                      {refReceipt(number)} — رقم محذوف متاح لإعادة الاستخدام
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
 
             <div className="form-grid two">
               <Field

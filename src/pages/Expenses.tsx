@@ -114,6 +114,9 @@ export function ExpensesPage() {
   const [form, setForm] = useState(emptyForm);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const [manualRequestNo, setManualRequestNo] = useState('');
+  const [reusableRequestNos, setReusableRequestNos] = useState<number[]>([]);
+  const [nextAutoRequestNo, setNextAutoRequestNo] = useState<number | null>(null);
   const [approvalTarget, setApprovalTarget] = useState<{ expense: Expense; decision: 'approved' | 'rejected' } | null>(null);
   const [approvalNotes, setApprovalNotes] = useState('');
   const [approving, setApproving] = useState(false);
@@ -157,6 +160,26 @@ export function ExpensesPage() {
   }, [status, category, search, realtimeVersion]);
 
   useEffect(() => {
+    if (!createOpen || !capabilities?.reuseExpenseNumbers) return;
+    let cancelled = false;
+    api
+      .get<{ reusable: number[]; next_auto: number }>('/expenses/reusable-numbers')
+      .then((payload) => {
+        if (cancelled) return;
+        setReusableRequestNos(payload.reusable ?? []);
+        setNextAutoRequestNo(payload.next_auto ?? null);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setReusableRequestNos([]);
+        setNextAutoRequestNo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, capabilities?.reuseExpenseNumbers]);
+
+  useEffect(() => {
     load();
     if (searchParams.get('status')) {
       setStatus(searchParams.get('status') ?? 'all');
@@ -168,6 +191,7 @@ export function ExpensesPage() {
 
   function openCreate() {
     setForm(emptyForm);
+    setManualRequestNo('');
     setFormError('');
     setCreateOpen(true);
   }
@@ -196,9 +220,11 @@ export function ExpensesPage() {
         notes: form.notes.trim() || null,
         attachment_url: form.attachment_url,
         attachments: form.attachments,
+        request_no: manualRequestNo ? Number(manualRequestNo) : null,
       });
       toast.success('تم إنشاء طلب الصرف. بانتظار اعتماد الأمين العام ثم مدير الصندوق');
       setCreateOpen(false);
+      setManualRequestNo('');
       await load(false);
     } catch (saveError) {
       setFormError(apiErrorMessage(saveError));
@@ -337,7 +363,11 @@ export function ExpensesPage() {
     if (!window.confirm(`هل تريد حذف طلب الصرف ${refExpense(expense.request_no)} نهائياً؟`)) return;
     try {
       await api.del(`/expenses/${expense.id}`);
-      toast.success('تم حذف طلب الصرف');
+      toast.success(
+        capabilities?.reuseExpenseNumbers
+          ? `تم حذف طلب الصرف — الرقم ${refExpense(expense.request_no)} متاح الآن لإعادة الاستخدام`
+          : 'تم حذف طلب الصرف'
+      );
       await load(false);
     } catch (deleteError) {
       toast.error(apiErrorMessage(deleteError));
@@ -639,6 +669,28 @@ export function ExpensesPage() {
         >
           <form id="expense-form" onSubmit={submitCreate} className="form-stack">
             {formError && <Alert tone="danger">{formError}</Alert>}
+            {capabilities?.reuseExpenseNumbers && (
+              <Field
+                label="رقم طلب الصرف"
+                hint={reusableRequestNos.length
+                  ? 'اتركه على الترقيم التلقائي، أو اختر رقماً لطلب محذوف لإعادة استخدامه'
+                  : 'لا توجد أرقام طلبات محذوفة حالياً — سيُستخدم الترقيم التلقائي'}
+              >
+                <Select
+                  value={manualRequestNo}
+                  onChange={(event) => setManualRequestNo(event.target.value)}
+                >
+                  <option value="">
+                    ترقيم تلقائي{nextAutoRequestNo ? ` — ${refExpense(nextAutoRequestNo)}` : ''}
+                  </option>
+                  {reusableRequestNos.map((number) => (
+                    <option key={number} value={String(number)}>
+                      {refExpense(number)} — رقم محذوف متاح لإعادة الاستخدام
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
             <div className="form-grid two">
               <Field label="فئة الصرف" required>
                 <Select

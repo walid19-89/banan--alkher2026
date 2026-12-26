@@ -119,8 +119,8 @@ const PERMISSION_KEYS = [
   'dashboard.view',
   'members.view', 'members.add', 'members.edit', 'members.delete', 'members.import', 'members.export',
   'subscriptions.view', 'subscriptions.add', 'subscriptions.edit', 'subscriptions.delete', 'subscriptions.pay',
-  'receipts.view', 'receipts.add', 'receipts.edit', 'receipts.delete', 'receipts.print',
-  'expenses.view', 'expenses.add', 'expenses.edit', 'expenses.delete', 'expenses.approve', 'expenses.pay', 'expenses.print',
+  'receipts.view', 'receipts.add', 'receipts.edit', 'receipts.delete', 'receipts.reuse_number', 'receipts.print',
+  'expenses.view', 'expenses.add', 'expenses.edit', 'expenses.delete', 'expenses.reuse_number', 'expenses.approve', 'expenses.pay', 'expenses.print',
   'reports.view', 'reports.export', 'reports.print',
   'secondary_box.view', 'secondary_box.manage',
   'audit.view',
@@ -204,11 +204,13 @@ function capabilitiesFor(role: string, permissions: Record<string, boolean>) {
     addReceipts: has('receipts.add'),
     editReceipts: has('receipts.edit'),
     deleteReceipts: has('receipts.delete'),
+    reuseReceiptNumbers: has('receipts.reuse_number'),
     printReceipts: has('receipts.print'),
     viewExpenses: has('expenses.view'),
     addExpenses: has('expenses.add'),
     editExpenses: has('expenses.edit'),
     deleteExpenses: has('expenses.delete'),
+    reuseExpenseNumbers: has('expenses.reuse_number'),
     printExpenses: has('expenses.print'),
     exportReports: has('reports.export'),
     printReports: has('reports.print'),
@@ -988,6 +990,67 @@ async function nextSequence(db: any, name: string) {
   const rows = await db`update sequences set value = value + 1 where name = ${name} returning value`;
   if (!rows.length) throw new HttpError(500, 'تسلسل المستندات غير مهيأ');
   return Number(rows[0].value);
+}
+
+function optionalDocumentNo(value: unknown, label: string): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1 || number > 2_147_483_647) {
+    throw new HttpError(400, `${label} يجب أن يكون رقماً صحيحاً موجباً`);
+  }
+  return number;
+}
+
+function manualDocumentNo(value: unknown, label: string, user: any, permission: string) {
+  const number = optionalDocumentNo(value, label);
+  if (number !== null) requireCap(user, permission);
+  return number;
+}
+
+/**
+ * Allocate a document number inside a transaction. When `manualNo` is given
+ * (a previously deleted number), no sequence increment happens and the number
+ * is validated as an unused gap within the already-issued range. Locking the
+ * sequence row serializes manual reuse with automatic allocation.
+ */
+async function allocateDocumentNo(tx: any, kind: 'receipt' | 'expense', manualNo: number | null) {
+  if (manualNo === null) {
+    return nextSequence(tx, kind === 'receipt' ? 'receipt' : 'expense_request');
+  }
+  const label = kind === 'receipt' ? 'رقم السند' : 'رقم طلب الصرف';
+  const seqRows = kind === 'receipt'
+    ? await tx`select value from sequences where name = 'receipt' for update`
+    : await tx`select value from sequences where name = 'expense_request' for update`;
+  if (!seqRows.length) throw new HttpError(500, 'تسلسل المستندات غير مهيأ');
+  if (manualNo > Number(seqRows[0].value)) {
+    throw new HttpError(400, `${label} ${manualNo} لم يصدر سابقاً. يمكن إعادة استخدام أرقام المستندات المحذوفة فقط`);
+  }
+  const used = kind === 'receipt'
+    ? await tx`select 1 from fund_receipts where receipt_no = ${manualNo} limit 1`
+    : await tx`select 1 from fund_expense_requests where request_no = ${manualNo} limit 1`;
+  if (used.length) {
+    throw new HttpError(409, `${label} ${manualNo} مستخدم حالياً. اختر رقماً محذوفاً آخر`);
+  }
+  return manualNo;
+}
+
+async function reusableDocumentNumbers(db: any, kind: 'receipt' | 'expense') {
+  const seqRows = await db`select value from sequences
+    where name = ${kind === 'receipt' ? 'receipt' : 'expense_request'} limit 1`;
+  if (!seqRows.length) throw new HttpError(500, 'تسلسل المستندات غير مهيأ');
+  const maxNo = Number(seqRows[0].value);
+  const rows = maxNo <= 0 ? [] : kind === 'receipt'
+    ? await db`select g.n::int as no
+        from generate_series(1, ${maxNo}::int) as g(n)
+        where not exists (select 1 from fund_receipts r where r.receipt_no = g.n)
+        order by g.n desc
+        limit 200`
+    : await db`select g.n::int as no
+        from generate_series(1, ${maxNo}::int) as g(n)
+        where not exists (select 1 from fund_expense_requests r where r.request_no = g.n)
+        order by g.n desc
+        limit 200`;
+  return { reusable: rows.map((row: any) => Number(row.no)), next_auto: maxNo + 1 };
 }
 
 async function cashPosition(db: any = sql) {
@@ -2461,6 +2524,12 @@ app.post('/subscriptions/:id/pay', async (c) => {
   requireCap(user, 'subscriptions.pay');
   const id = c.req.param('id');
   const body = await c.req.json();
+  const manualReceiptNo = manualDocumentNo(
+    body?.receipt_no,
+    'رقم السند',
+    user,
+    'receipts.reuse_number'
+  );
 
   const result = await sql.begin(async (tx) => {
     const rows = await tx`select s.*, m.full_name, m.member_no
@@ -2483,7 +2552,7 @@ app.post('/subscriptions/:id/pay', async (c) => {
     const receiptId = crypto.randomUUID();
 
     await tx`update fund_subscriptions set paid_amount = ${Number(subscription.amount)}, status = 'paid' where id = ${id}`;
-    const receiptNo = await nextSequence(tx, 'receipt');
+    const receiptNo = await allocateDocumentNo(tx, 'receipt', manualReceiptNo);
     await tx`insert into fund_receipts
       (id, receipt_no, receipt_type, member_id, subscription_id, donor_name, amount,
        payment_method, is_restricted, receipt_date, notes, created_by)
@@ -2711,6 +2780,12 @@ app.get('/receipts', async (c) => {
   });
 });
 
+app.get('/receipts/reusable-numbers', async (c) => {
+  const user = await requireUser(c);
+  requireCap(user, 'receipts.reuse_number');
+  return c.json(await reusableDocumentNumbers(sql, 'receipt'));
+});
+
 app.get('/receipts/:id', async (c) => {
   const user = await requireUser(c);
   if (user.role !== 'member') requireCap(user, 'receipts.view');
@@ -2763,6 +2838,12 @@ app.post('/receipts', async (c) => {
   const user = await requireUser(c);
   requireCap(user, 'receipts.add');
   const body = await c.req.json();
+  const manualReceiptNo = manualDocumentNo(
+    body?.receipt_no,
+    'رقم السند',
+    user,
+    'receipts.reuse_number'
+  );
 
   const receiptType = oneOf(body?.receipt_type, ['subscription', 'donation', 'other'], { name: 'نوع السند' });
   const paymentMethod = oneOf(body?.payment_method ?? 'cash', ['cash', 'bank_transfer'], { name: 'طريقة الدفع' });
@@ -2800,7 +2881,7 @@ app.post('/receipts', async (c) => {
         donorName = subscription.full_name;
         const receiptId = crypto.randomUUID();
         await tx`update fund_subscriptions set paid_amount = ${Number(subscription.amount)}, status = 'paid' where id = ${subscriptionId}`;
-        const receiptNo = await nextSequence(tx, 'receipt');
+        const receiptNo = await allocateDocumentNo(tx, 'receipt', manualReceiptNo);
         await tx`insert into fund_receipts
           (id, receipt_no, receipt_type, member_id, subscription_id, donor_name, amount,
            entry_currency, entry_amount, entry_rate,
@@ -2859,7 +2940,7 @@ app.post('/receipts', async (c) => {
       }
 
       const receiptId = crypto.randomUUID();
-      const receiptNo = await nextSequence(tx, 'receipt');
+      const receiptNo = await allocateDocumentNo(tx, 'receipt', manualReceiptNo);
       await tx`insert into fund_receipts
         (id, receipt_no, receipt_type, member_id, subscription_id, donor_name, amount,
          entry_currency, entry_amount, entry_rate,
@@ -2898,7 +2979,7 @@ app.post('/receipts', async (c) => {
 
   const id = crypto.randomUUID();
   await sql.begin(async (tx) => {
-    const receiptNo = await nextSequence(tx, 'receipt');
+    const receiptNo = await allocateDocumentNo(tx, 'receipt', manualReceiptNo);
     await tx`insert into fund_receipts
       (id, receipt_no, receipt_type, member_id, subscription_id, donor_name, amount,
        entry_currency, entry_amount, entry_rate,
@@ -3238,6 +3319,12 @@ app.get('/expenses', async (c) => {
   });
 });
 
+app.get('/expenses/reusable-numbers', async (c) => {
+  const user = await requireUser(c);
+  requireCap(user, 'expenses.reuse_number');
+  return c.json(await reusableDocumentNumbers(sql, 'expense'));
+});
+
 app.get('/expenses/:id', async (c) => {
   const user = await requireUser(c);
   requireCap(user, 'expenses.view');
@@ -3250,6 +3337,12 @@ app.post('/expenses', async (c) => {
   const user = await requireUser(c);
   requireCap(user, 'expenses.add');
   const body = await c.req.json();
+  const manualRequestNo = manualDocumentNo(
+    body?.request_no,
+    'رقم طلب الصرف',
+    user,
+    'expenses.reuse_number'
+  );
   const category = oneOf(body?.category, ['social_aid', 'charitable_aid', 'medical_aid', 'emergency_aid', 'operational'], { name: 'فئة الصرف' });
   const beneficiaryName = str(body?.beneficiary_name, { name: 'اسم المستفيد', required: true, min: 2, max: 150 });
   const beneficiaryPhone = str(body?.beneficiary_phone, { name: 'هاتف المستفيد', max: 30 });
@@ -3262,7 +3355,7 @@ app.post('/expenses', async (c) => {
   const id = crypto.randomUUID();
 
   const result = await sql.begin(async (tx) => {
-    const requestNo = await nextSequence(tx, 'expense_request');
+    const requestNo = await allocateDocumentNo(tx, 'expense', manualRequestNo);
     await tx`insert into fund_expense_requests
       (id, request_no, category, beneficiary_name, beneficiary_phone, description, amount,
        requested_date, status, approval_count, attachment_url, notes, created_by)
